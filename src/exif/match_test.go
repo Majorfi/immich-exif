@@ -1,6 +1,7 @@
 package exif
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -154,6 +155,248 @@ func TestAllLocationTagValuesMatch(t *testing.T) {
 			got := AllLocationTagValuesMatch(tc.existing, strict, fallback, tc.expected)
 			if got != tc.want {
 				t.Fatalf("expected %v, got %v", tc.want, got)
+			}
+		})
+	}
+}
+
+func TestAllLocationTagValuesMatchIPTCTruncation(t *testing.T) {
+	long := strings.Repeat("é", 40)
+	truncated := strings.Repeat("é", 32)
+	strict := []string{"IPTC:City", "XMP-photoshop:City"}
+	fallback := []string{"City"}
+
+	testCases := []struct {
+		name     string
+		existing ExifTagMap
+		want     bool
+	}{
+		{
+			name:     "truncated IPTC with full XMP matches long value",
+			existing: ExifTagMap{"IPTC:City": truncated, "XMP-photoshop:City": long},
+			want:     true,
+		},
+		{
+			name:     "full untruncated IPTC with full XMP matches long value",
+			existing: ExifTagMap{"IPTC:City": long, "XMP-photoshop:City": long},
+			want:     true,
+		},
+		{
+			name:     "truncated IPTC without XMP still mismatches",
+			existing: ExifTagMap{"IPTC:City": truncated},
+			want:     false,
+		},
+		{
+			name:     "full untruncated IPTC without XMP still mismatches",
+			existing: ExifTagMap{"IPTC:City": long},
+			want:     false,
+		},
+		{
+			name:     "unrelated IPTC value mismatches",
+			existing: ExifTagMap{"IPTC:City": strings.Repeat("x", 32), "XMP-photoshop:City": long},
+			want:     false,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := AllLocationTagValuesMatch(tc.existing, strict, fallback, long); got != tc.want {
+				t.Fatalf("expected %v, got %v", tc.want, got)
+			}
+		})
+	}
+}
+
+func TestAllLocationTagValuesMatchUTF8IPTC(t *testing.T) {
+	long := strings.Repeat("é", 37)
+	strict := []string{"IPTC:City", "XMP-photoshop:City"}
+	fallback := []string{"City"}
+
+	testCases := []struct {
+		name     string
+		existing ExifTagMap
+		expected string
+		want     bool
+	}{
+		{
+			name: "UTF-8 file stores 32 bytes",
+			existing: ExifTagMap{
+				"CodedCharacterSet":  "\x1b%G",
+				"IPTC:City":          strings.Repeat("é", 16),
+				"XMP-photoshop:City": long,
+			},
+			expected: long,
+			want:     true,
+		},
+		{
+			name: "UTF-8 file replaces a split character with a period",
+			existing: ExifTagMap{
+				"IPTC:CodedCharacterSet": "\x1b%G",
+				"IPTC:City":              strings.Repeat("a", 31) + ".",
+				"XMP-photoshop:City":     strings.Repeat("a", 31) + "é",
+			},
+			expected: strings.Repeat("a", 31) + "é",
+			want:     true,
+		},
+		{
+			name: "UTF-8 file with Latin-character count mismatches",
+			existing: ExifTagMap{
+				"CodedCharacterSet":  "\x1b%G",
+				"IPTC:City":          strings.Repeat("é", 32),
+				"XMP-photoshop:City": long,
+			},
+			expected: long,
+			want:     false,
+		},
+		{
+			name: "UTF-8 file still requires XMP",
+			existing: ExifTagMap{
+				"CodedCharacterSet": "\x1b%G",
+				"IPTC:City":         strings.Repeat("é", 16),
+			},
+			expected: long,
+			want:     false,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := AllLocationTagValuesMatch(tc.existing, strict, fallback, tc.expected); got != tc.want {
+				t.Fatalf("expected %v, got %v", tc.want, got)
+			}
+		})
+	}
+}
+
+func TestAllLocationTagValuesMatchCountryLimit(t *testing.T) {
+	long := strings.Repeat("a", 70)
+	strict := []string{"IPTC:Country-PrimaryLocationName", "XMP-photoshop:Country"}
+	fallback := []string{"Country-PrimaryLocationName", "Country"}
+
+	testCases := []struct {
+		name     string
+		existing ExifTagMap
+		expected string
+		want     bool
+	}{
+		{
+			name: "64-char IPTC with full XMP matches",
+			existing: ExifTagMap{
+				"IPTC:Country-PrimaryLocationName": strings.Repeat("a", 64),
+				"XMP-photoshop:Country":            long,
+			},
+			expected: long,
+			want:     true,
+		},
+		{
+			name: "full 70-char IPTC with full XMP matches",
+			existing: ExifTagMap{
+				"IPTC:Country-PrimaryLocationName": long,
+				"XMP-photoshop:Country":            long,
+			},
+			expected: long,
+			want:     true,
+		},
+		{
+			name: "32-char IPTC is too short for a 64-char country limit",
+			existing: ExifTagMap{
+				"IPTC:Country-PrimaryLocationName": strings.Repeat("a", 32),
+				"XMP-photoshop:Country":            long,
+			},
+			expected: long,
+			want:     false,
+		},
+		{
+			name: "52-char country is stored in full",
+			existing: ExifTagMap{
+				"IPTC:Country-PrimaryLocationName": "United Kingdom of Great Britain and Northern Ireland",
+				"XMP-photoshop:Country":            "United Kingdom of Great Britain and Northern Ireland",
+			},
+			expected: "United Kingdom of Great Britain and Northern Ireland",
+			want:     true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := AllLocationTagValuesMatch(tc.existing, strict, fallback, tc.expected); got != tc.want {
+				t.Fatalf("expected %v, got %v", tc.want, got)
+			}
+		})
+	}
+}
+
+func TestTruncateIPTC(t *testing.T) {
+	testCases := []struct {
+		name        string
+		key         string
+		value       string
+		utf8Charset bool
+		want        string
+	}{
+		{
+			name:  "Latin-1 city keeps 32 characters",
+			key:   "IPTC:City",
+			value: strings.Repeat("é", 37),
+			want:  strings.Repeat("é", 32),
+		},
+		{
+			name:  "short value unchanged",
+			key:   "IPTC:City",
+			value: "Paris",
+			want:  "Paris",
+		},
+		{
+			name:  "state limit",
+			key:   "IPTC:Province-State",
+			value: strings.Repeat("x", 33),
+			want:  strings.Repeat("x", 32),
+		},
+		{
+			name:  "country limit",
+			key:   "IPTC:Country-PrimaryLocationName",
+			value: strings.Repeat("x", 65),
+			want:  strings.Repeat("x", 64),
+		},
+		{
+			name:  "country under limit unchanged",
+			key:   "IPTC:Country-PrimaryLocationName",
+			value: "United Kingdom of Great Britain and Northern Ireland",
+			want:  "United Kingdom of Great Britain and Northern Ireland",
+		},
+		{
+			name:        "UTF-8 limit counts bytes",
+			key:         "IPTC:City",
+			value:       strings.Repeat("é", 37),
+			utf8Charset: true,
+			want:        strings.Repeat("é", 16),
+		},
+		{
+			name:        "UTF-8 cut replaces split two-byte character",
+			key:         "IPTC:City",
+			value:       strings.Repeat("a", 31) + "é",
+			utf8Charset: true,
+			want:        strings.Repeat("a", 31) + ".",
+		},
+		{
+			name:        "UTF-8 cut replaces split three-byte character",
+			key:         "IPTC:City",
+			value:       strings.Repeat("a", 30) + "€",
+			utf8Charset: true,
+			want:        strings.Repeat("a", 30) + "..",
+		},
+		{
+			name:  "tag without a known limit unchanged",
+			key:   "XMP-photoshop:City",
+			value: strings.Repeat("x", 100),
+			want:  strings.Repeat("x", 100),
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := truncateIPTC(tc.key, tc.value, tc.utf8Charset); got != tc.want {
+				t.Fatalf("expected %q, got %q", tc.want, got)
 			}
 		})
 	}
