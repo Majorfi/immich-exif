@@ -6,9 +6,22 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const gpsMatchTolerance = 0.00001
+
+// iptcTextLimits are the maximum lengths exiftool accepts for IPTC location
+// text tags, taken from its IPTC tag table. The limit applies to bytes of the
+// encoded IPTC charset: exiftool converts text to Latin-1 (one byte per
+// character) unless the file sets CodedCharacterSet to UTF-8, where a cut can
+// split a character and exiftool replaces the broken bytes with '.'.
+var iptcTextLimits = map[string]int{
+	"IPTC:City":                        32,
+	"IPTC:Province-State":              32,
+	"IPTC:Country-PrimaryLocationName": 64,
+}
+
 const minTimezoneOffsetMinutes = -12 * 60
 const maxTimezoneOffsetMinutes = 14 * 60
 
@@ -86,10 +99,81 @@ func hasAnyTagValue(existing ExifTagMap, keys []string) bool {
 	return false
 }
 
+// iptcUTF8 reports whether the file declares UTF-8 IPTC text. The tag is read
+// with -n, so CodedCharacterSet is the raw "ESC % G" marker; the decoded
+// spelling is accepted too.
+func iptcUTF8(existing ExifTagMap) bool {
+	for _, key := range []string{"IPTC:CodedCharacterSet", "CodedCharacterSet"} {
+		if StringMatch(existing[key], "\x1b%G") || StringMatch(existing[key], "UTF8") {
+			return true
+		}
+	}
+	return false
+}
+
+// truncateUTF8Bytes cuts value to at most limit UTF-8 bytes the way exiftool
+// does, replacing the remaining bytes of a character split by the cut with '.'.
+func truncateUTF8Bytes(value string, limit int) string {
+	if len(value) <= limit {
+		return value
+	}
+	var b strings.Builder
+	rest := value[:limit]
+	for len(rest) > 0 {
+		r, size := utf8.DecodeRuneInString(rest)
+		if r == utf8.RuneError && size == 1 {
+			b.WriteByte('.')
+		} else {
+			b.WriteString(rest[:size])
+		}
+		rest = rest[size:]
+	}
+	return b.String()
+}
+
+// truncateIPTC shortens value to the tag's IPTC text limit the same way
+// exiftool does. Tags without a known limit are returned unchanged.
+func truncateIPTC(key, value string, utf8Charset bool) string {
+	limit, ok := iptcTextLimits[key]
+	if !ok {
+		return value
+	}
+	if utf8Charset {
+		return truncateUTF8Bytes(value, limit)
+	}
+	// Latin-1 encodes each character in one byte, so the byte limit is a
+	// character limit. Exiftool replaces characters outside Latin-1 with '?'
+	// without changing the length.
+	if utf8.RuneCountInString(value) <= limit {
+		return value
+	}
+	return string([]rune(value)[:limit])
+}
+
+// expectedLocationValue returns the value exiftool stores for a location tag.
+// IPTC tags are length-limited, so a longer Immich value is stored there
+// truncated while the XMP copy keeps the full value.
+func expectedLocationValue(key, expected string, existing ExifTagMap) string {
+	return truncateIPTC(key, expected, iptcUTF8(existing))
+}
+
+// locationValueMatches reports whether existing holds expected for a location
+// tag. An IPTC tag also matches the full untruncated value, so a file that
+// already carries it is not rewritten just to shorten it.
+func locationValueMatches(key string, existing any, expected string, tags ExifTagMap) bool {
+	if StringMatch(existing, expected) {
+		return true
+	}
+	if _, ok := iptcTextLimits[key]; !ok {
+		return false
+	}
+	return StringMatch(existing, expectedLocationValue(key, expected, tags))
+}
+
 func AllLocationTagValuesMatch(existing ExifTagMap, strictKeys, fallbackKeys []string, expected string) bool {
 	if hasAnyTagValue(existing, strictKeys) {
 		for _, key := range strictKeys {
-			if !StringMatch(existing[key], expected) {
+			if !locationValueMatches(key, existing[key], expected, existing) {
 				return false
 			}
 		}

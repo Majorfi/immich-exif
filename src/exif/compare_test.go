@@ -1,6 +1,7 @@
 package exif
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -816,6 +817,157 @@ func TestCompareSimpleStringOnlyIfEmptyWritesWhenWhitespace(t *testing.T) {
 	}
 	if !hasMake {
 		t.Fatalf("expected -Make=Canon when existing Make is whitespace, got %v", args)
+	}
+}
+
+const (
+	longTestCity          = "United Townships of Dysart, Dudley, Harcourt, Guilford, Harburn, Bruton, Havelock, Eyre and Clyde"
+	truncatedTestCity     = "United Townships of Dysart, Dudl"
+	countryUnderTestLimit = "United Kingdom of Great Britain and Northern Ireland"
+	countryOverTestLimit  = "United Kingdom of Great Britain and Northern Ireland Overseas Territories"
+)
+
+func TestCompareLocationLongValueMatchesTruncatedIPTC(t *testing.T) {
+	longCity := longTestCity
+	exif := &model.ExifInfo{City: &longCity}
+	existing := ExifTagMap{
+		"IPTC:City":          truncatedTestCity,
+		"XMP-photoshop:City": longCity,
+	}
+	changes := CompareMetadata(exif, existing)
+	if len(changes) != 0 {
+		t.Fatalf("expected no changes for truncated IPTC + full XMP, got %v", CollectExifArgs(changes))
+	}
+}
+
+func TestCompareLocationLongValueFullIPTCNotRewritten(t *testing.T) {
+	longCity := longTestCity
+	exif := &model.ExifInfo{City: &longCity}
+	existing := ExifTagMap{
+		"IPTC:City":          longCity,
+		"XMP-photoshop:City": longCity,
+	}
+	if changes := CompareMetadata(exif, existing); len(changes) != 0 {
+		t.Fatalf("expected no changes for full IPTC + full XMP, got %v", CollectExifArgs(changes))
+	}
+}
+
+func TestCompareLocationLongValueFullIPTCWithMissingXMP(t *testing.T) {
+	longCity := longTestCity
+	exif := &model.ExifInfo{City: &longCity}
+	existing := ExifTagMap{"IPTC:City": longCity}
+
+	changes := CompareMetadata(exif, existing)
+	args := CollectExifArgs(changes)
+	if !slices.Contains(args, "-XMP-photoshop:City="+longCity) {
+		t.Fatalf("expected full XMP arg, got %v", args)
+	}
+	entries := CollectDiffEntries(changes)
+	if len(entries) != 1 || entries[0].Tag != "City (XMP-photoshop:City)" || entries[0].Symbol != model.DiffAdd {
+		t.Fatalf("expected only an XMP addition diff, got %v", entries)
+	}
+}
+
+func TestCompareLocationLongValueWritesFullValueToBothTags(t *testing.T) {
+	longCity := longTestCity
+	exif := &model.ExifInfo{City: &longCity}
+	existing := ExifTagMap{"IPTC:City": truncatedTestCity}
+
+	changes := CompareMetadata(exif, existing)
+	args := CollectExifArgs(changes)
+	foundIPTC, foundXMP := false, false
+	for _, arg := range args {
+		switch arg {
+		case "-IPTC:City=" + longCity:
+			foundIPTC = true
+		case "-XMP-photoshop:City=" + longCity:
+			foundXMP = true
+		}
+	}
+	if !foundIPTC || !foundXMP {
+		t.Fatalf("expected full IPTC and XMP args, got %v", args)
+	}
+
+	entries := CollectDiffEntries(changes)
+	if len(entries) != 1 || entries[0].Tag != "City (XMP-photoshop:City)" || entries[0].Symbol != model.DiffAdd {
+		t.Fatalf("expected only an XMP addition diff, got %v", entries)
+	}
+}
+
+func TestCompareLocationUTF8IPTCCharset(t *testing.T) {
+	longCity := strings.Repeat("é", 37)
+	exif := &model.ExifInfo{City: &longCity}
+	existing := ExifTagMap{
+		"CodedCharacterSet":  "\x1b%G",
+		"IPTC:City":          strings.Repeat("é", 16),
+		"XMP-photoshop:City": longCity,
+	}
+	if changes := CompareMetadata(exif, existing); len(changes) != 0 {
+		t.Fatalf("expected no changes for UTF-8 IPTC truncated on bytes, got %v", CollectExifArgs(changes))
+	}
+}
+
+func TestCompareLocationLongValueAddsBothWhenMissing(t *testing.T) {
+	longState := strings.Repeat("é", 40)
+	exif := &model.ExifInfo{State: &longState}
+	changes := CompareMetadata(exif, ExifTagMap{})
+
+	args := CollectExifArgs(changes)
+	foundIPTC, foundXMP := false, false
+	for _, arg := range args {
+		if arg == "-IPTC:Province-State="+longState {
+			foundIPTC = true
+		}
+		if arg == "-XMP-photoshop:State="+longState {
+			foundXMP = true
+		}
+	}
+	if !foundIPTC || !foundXMP {
+		t.Fatalf("expected full IPTC and XMP args, got %v", args)
+	}
+}
+
+func TestCompareLocationCountryLimit(t *testing.T) {
+	underLimit := countryUnderTestLimit
+	overLimit := countryOverTestLimit
+
+	if len([]rune(underLimit)) > 64 {
+		t.Fatalf("test value must fit the 64-char country limit, got %d", len([]rune(underLimit)))
+	}
+	if len([]rune(overLimit)) <= 64 {
+		t.Fatalf("test value must exceed the 64-char country limit, got %d", len([]rune(overLimit)))
+	}
+
+	t.Run("country under 64 chars matches in full", func(t *testing.T) {
+		exif := &model.ExifInfo{Country: &underLimit}
+		existing := ExifTagMap{
+			"IPTC:Country-PrimaryLocationName": underLimit,
+			"XMP-photoshop:Country":            underLimit,
+		}
+		if changes := CompareMetadata(exif, existing); len(changes) != 0 {
+			t.Fatalf("expected no changes, got %v", CollectExifArgs(changes))
+		}
+	})
+
+	t.Run("country over 64 chars matches truncated IPTC", func(t *testing.T) {
+		exif := &model.ExifInfo{Country: &overLimit}
+		existing := ExifTagMap{
+			"IPTC:Country-PrimaryLocationName": string([]rune(overLimit)[:64]),
+			"XMP-photoshop:Country":            overLimit,
+		}
+		if changes := CompareMetadata(exif, existing); len(changes) != 0 {
+			t.Fatalf("expected no changes, got %v", CollectExifArgs(changes))
+		}
+	})
+}
+
+func TestCompareLocationShortValueUnchanged(t *testing.T) {
+	city := "Paris"
+	exif := &model.ExifInfo{City: &city}
+	changes := CompareMetadata(exif, ExifTagMap{})
+	args := CollectExifArgs(changes)
+	if !slices.Contains(args, "-IPTC:City=Paris") || !slices.Contains(args, "-XMP-photoshop:City=Paris") {
+		t.Fatalf("expected full short value for IPTC and XMP, got %v", args)
 	}
 }
 

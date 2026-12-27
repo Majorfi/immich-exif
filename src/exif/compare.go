@@ -176,6 +176,9 @@ func CompareLocation(label string, value *string, strictKeys, fallbackKeys []str
 		return nil
 	}
 
+	// Both tags are written with the full value; exiftool truncates the
+	// over-limit IPTC copy itself, and the comparison above expects that
+	// stored form on the next run.
 	tc := &TagChange{
 		Args: []string{
 			fmt.Sprintf(iptcArg, val),
@@ -185,7 +188,10 @@ func CompareLocation(label string, value *string, strictKeys, fallbackKeys []str
 
 	if hasAnyTagValue(existing, strictKeys) {
 		for _, key := range strictKeys {
-			tc.Diffs = appendStringDiff(tc.Diffs, label+" ("+key+")", existing[key], val)
+			tc.Diffs = appendDiff(tc.Diffs, label+" ("+key+")", existing[key],
+				expectedLocationValue(key, val, existing), func(e any, _ string) bool {
+					return locationValueMatches(key, e, val, existing)
+				})
 		}
 	} else {
 		var old any
